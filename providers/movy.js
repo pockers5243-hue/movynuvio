@@ -458,6 +458,22 @@ function mapCityPayload(obj, city, details, type, season, episode, id) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Diagnostics (never fail silently)                                   */
+/* ------------------------------------------------------------------ */
+
+function diagnosticStream(name, message) {
+    return {
+        name: name,
+        title: message,
+        size: message,
+        url: "data:text/plain;charset=utf-8," + encodeURIComponent(message),
+        quality: "",
+        language: "",
+        provider: "movy"
+    };
+}
+
+/* ------------------------------------------------------------------ */
 /* Main entry point                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -473,9 +489,28 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
             console.warn("[Movy] could not resolve details for tmdb " + id);
             return [];
         }
-        console.log("[Movy] " + details.title + " (" + details.year + ") via " + apiBase());
+        console.log("[Movy] " + details.title + " (" + details.year + ")");
 
         const base = apiBase();
+        if (!relayConfigured()) {
+            const r = await fetchText(MOVY_API + "/seed?mediaId=" + id, { "Referer": "https://www.movy.sc/" });
+            if (r.status === 403 || r.status === 0 || (r.text || "").indexOf("forbidden") !== -1) {
+                return [diagnosticStream("Movy (relay required)",
+                    "Movy: the stream API blocks Nuvio's requests directly.\n" +
+                    "Run movy-relay.py on your network, then open this scraper's settings (gear icon)\n" +
+                    "and set the Relay URL, e.g. http://192.168.1.10:8787")];
+            }
+        } else {
+            try {
+                const h = await fetchText(base + "/health");
+                if (h.status !== 200) throw new Error("HTTP " + h.status);
+            } catch (e) {
+                return [diagnosticStream("Movy (relay unreachable)",
+                    "Movy: cannot reach the relay at " + base + "\n" +
+                    "Check that movy-relay.py is running and the address is correct,\n" +
+                    "e.g. open http://" + base.replace(/^https?:\/\//, "") + "/health in a browser (should say ok)")];
+            }
+        }
         let seed;
         try {
             seed = await getSeed(base, id);
