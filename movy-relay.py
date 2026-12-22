@@ -73,6 +73,15 @@ PORT = int(os.environ.get("PORT", "8787"))
 
 REFERER_API = "https://www.movy.sc/"
 REFERER_CDN = "https://www.vidy.st/"
+# The wecollege backend serves two sister sites; the Referer must be one of
+# these (anything else is rejected). Providers select via ?ref=<site>.
+ALLOWED_REFS = {"movy": REFERER_API, "vidy": REFERER_CDN}
+
+
+def referer_for(ref_raw):
+    """Map ?ref=movy|vidy to an allowed upstream Referer."""
+    key = (ref_raw or "movy").strip().lower()
+    return ALLOWED_REFS.get(key, REFERER_API)
 
 CACHE_TTL = 300           # seconds a rewritten playlist stays valid
 FRESH_TTL = 600           # seconds a self-healed URL mapping stays valid
@@ -220,7 +229,7 @@ def parse_ctx(raw):
 
 
 def sources_qs(ctx, seed):
-    """Build the /sources query exactly like the provider does
+    """Build the /sources query exactly like the providers do
     (title double-encoded, everything else single-encoded)."""
     media_id = str(ctx["mediaId"])
     mtype = "tv" if str(ctx.get("type")) == "tv" else "movie"
@@ -251,6 +260,7 @@ def self_heal(ctx, stale_path):
     key = (
         ctx.get("city", "miami"), str(ctx.get("mediaId")),
         str(ctx.get("seasonId") or 1), str(ctx.get("episodeId") or 1),
+        str(ctx.get("ref", "movy")),
     )
     now = time.time()
     hit = _fresh_urls.get(key)
@@ -262,9 +272,10 @@ def self_heal(ctx, stale_path):
     city = str(ctx.get("city", "miami")).lower()
     if city not in CITIES:
         city = "miami"
+    referer = referer_for(str(ctx.get("ref", "movy")))
     try:
         status, body = upstream_get(
-            UPSTREAM + "/seed?mediaId=" + media_id, REFERER_API)
+            UPSTREAM + "/seed?mediaId=" + media_id, referer)
         if status != 200:
             return None
         seed = json.loads(body).get("seed")
@@ -272,7 +283,7 @@ def self_heal(ctx, stale_path):
             return None
         status, body = upstream_get(
             UPSTREAM + "/" + city + "/sources?" + sources_qs(ctx, seed),
-            REFERER_API)
+            referer)
         if status != 200:
             return None
         plain = decrypt_payload(body.decode("utf-8", "replace"), seed,
@@ -374,6 +385,7 @@ class Relay(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path.strip("/")
         qs = parse_qs(u.query, keep_blank_values=True)
+        referer = referer_for(qs.get("ref", [""])[0])
 
         if path == "health":
             return self._send(200, "ok")
@@ -386,7 +398,7 @@ class Relay(BaseHTTPRequestHandler):
             media_id = (qs.get("mediaId", [""])[0] or "").strip()
             if not re.fullmatch(r"\d+", media_id):
                 return self._send(400, '{"error":"bad mediaId"}')
-            return self._forward("/seed?mediaId=" + media_id)
+            return self._forward("/seed?mediaId=" + media_id, referer)
 
         if "/" in path:
             city, _, rest = path.partition("/")
@@ -394,14 +406,15 @@ class Relay(BaseHTTPRequestHandler):
                 query = u.query
                 if not query or "tmdbId=" not in query:
                     return self._send(400, '{"error":"missing tmdbId"}')
-                return self._forward("/" + city.lower() + "/sources?" + query)
+                return self._forward("/" + city.lower() + "/sources?" + query,
+                                     referer)
 
         return self._send(404, '{"error":"not found"}')
 
-    def _forward(self, upstream_path):
+    def _forward(self, upstream_path, referer=REFERER_API):
         url = UPSTREAM + upstream_path
         try:
-            status, body = upstream_get(url, REFERER_API)
+            status, body = upstream_get(url, referer)
             self._send(status, body)
         except Exception as e:  # noqa: BLE001
             self._send(502, '{"error":"relay upstream failed: %s"}'
@@ -444,15 +457,20 @@ class Relay(BaseHTTPRequestHandler):
                 print("[relay] 403 on %s - self-healing" % p.path[:40],
                       flush=True)
                 fresh = self_heal(ctx, p.path)
+                print("[relay] self-heal fresh url: %s"
+                      % (fresh[:90] if fresh else "NONE"), flush=True)
                 if fresh:
                     try:
                         status, body = upstream_get(fresh, REFERER_CDN)
+                        print("[relay] self-heal refetch: %d" % status,
+                              flush=True)
                         if status == 200 and body.lstrip()[:7].startswith(
                                 b"#EXTM3U"):
                             return self._serve_playlist(body, target,
                                                         ctx_raw)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as e:  # noqa: BLE001
+                        print("[relay] self-heal refetch failed: %s"
+                              % type(e).__name__, flush=True)
 
         # 4. last resort: fresh connections (helps on some NATs)
         if status == 403:

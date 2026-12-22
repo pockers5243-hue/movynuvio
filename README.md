@@ -1,15 +1,24 @@
-# Movy (movy.sc) scraper for Nuvio
+# Movy + VidSrc scrapers for Nuvio
 
-Adds [movy.sc](https://www.movy.sc/) as a stream source to Nuvio (the "bring
-your own sources" media app), as a local scraper plugin in the
+Adds two stream sources to Nuvio (the "bring your own sources" media app), as
+local scraper plugins in the
 [All-in-One-Nuvio](https://github.com/NuvioPlugin/All-in-One-Nuvio) plugin
-repository format.
+repository format:
 
-- **Movies and TV shows**, up to 4K, with embedded subtitle tracks (up to 6
-  languages)
+- **Movy** (movy.sc) and **VidSrc** (vidsrc.mov) - movies and TV shows, up to
+  4K, with embedded subtitle tracks (up to 6 languages)
 - Multi-server support (Miami, Boise, Seattle, Atlanta, Phoenix, Portland, ...)
 - Self-healing playback: stale playlist signatures are re-signed automatically
+- Setup diagnostics: if the relay is missing or unreachable, the scraper shows
+  an explanatory entry in the source picker instead of failing silently
 - Clean, readable provider code (no obfuscation), GPL-3.0 like the parent repo
+
+About vidsrc.mov: its own "primary" player is protected by a Cloudflare
+Turnstile captcha gate (unsolvable headlessly), so the VidSrc scraper plays
+through the site's **Premium server** (vidy.st) instead - the same media pool
+vidsrc.mov itself embeds - and uses vidsrc.mov's open metadata API for
+quality info and CAM warnings. The Movy scraper works the same way through
+movy.sc's backend.
 
 ## Why a relay is needed
 
@@ -25,14 +34,21 @@ While reverse-engineering the site, three protection layers turned up:
 curl_cffi's Chrome TLS impersonation over one pinned session, and it proxies
 HLS playlists so the signature always matches. Segments themselves stream
 directly from the CDN to your device - no video bytes flow through the relay.
+The same relay serves both scrapers: requests carry `ref=movy` or `ref=vidy`
+so the correct site Referer is used upstream.
 
-**Self-healing playback.** The provider tags every proxied playlist URL with a
+**Self-healing playback.** Each scraper tags every proxied playlist URL with a
 `ctx` token describing the content. If a playlist fetch ever returns 403 (the
 device waited too long, or your network rotates egress IPs - mobile data,
 CGNAT, some cloud sandboxes), the relay silently re-runs the whole
 seed -> sources -> decrypt -> fetch chain in one same-connection burst and
 serves the freshly signed playlist. Verified against a rotating-IP network,
-including a forced-stale-signature test.
+including forced-stale-signature tests (3/3 healed).
+
+**No more silent failures.** If the relay is not configured or unreachable,
+the scrapers return one explanatory entry ("relay required" /
+"relay unreachable") in Nuvio's source picker, so an empty result is never a
+mystery.
 
 Everything here was verified end-to-end: API calls, payload decryption
 (base64 + custom keystream, "mvm1" magic), playlist rewriting, self-heal,
@@ -43,9 +59,10 @@ CDN needs.
 
 | File | Purpose |
 |---|---|
-| `manifest.json` | Nuvio repository manifest (registers the scraper) |
-| `providers/movy.js` | The Nuvio scraper plugin |
-| `movy-relay.py` | Companion relay (run on a machine on your network) |
+| `manifest.json` | Nuvio repository manifest (registers both scrapers) |
+| `providers/movy.js` | Movy scraper plugin |
+| `providers/vidsrc.js` | VidSrc (vidsrc.mov) scraper plugin |
+| `movy-relay.py` | Companion relay for both scrapers (run on your network) |
 
 ## Setup
 
@@ -91,8 +108,8 @@ https://raw.githubusercontent.com/<your-username>/movy-nuvio/refs/heads/main/man
 
 (for the fork route: `.../<your-username>/All-in-One-Nuvio/refs/heads/main/manifest.json`)
 
-Refresh, then enable the **Movy** scraper. (The gear icon opens the settings
-below.)
+Refresh, then enable the **Movy** and **VidSrc** scrapers. (The gear icons open
+the settings below.)
 
 ### 3. Run the relay
 
@@ -107,32 +124,48 @@ Find that machine's LAN IP (e.g. `192.168.1.10`) and make sure the port is
 allowed through its firewall. Keep it on a trusted LAN - the relay is a
 personal tool and will happily proxy any https URL it is given.
 
-### 4. Point the scraper at the relay
+### 4. Point the scrapers at the relay
 
-Nuvio -> **Settings -> Local Scrapers -> Movy (gear icon)**:
+Nuvio -> **Settings -> Local Scrapers -> Movy / VidSrc (gear icon)**, for each
+scraper:
 
 - **Relay URL**: `http://192.168.1.10:8787` (your relay's address)
 - **Proxy HLS playlists**: leave ON (recommended - playlists are signed for
   the relay's IP; segments still stream directly to the device)
 - **Cities**: optionally trim the server list, e.g. `miami,boise,seattle`
 
-Open any movie or show, and Movy streams appear in the source picker
-(2160p/1080p/720p/480p plus an "Auto" master-playlist option).
+Open any movie or show, and Movy / VidSrc streams appear in the source picker
+(2160p/1080p/720p/480p plus an "Auto" master-playlist option; VidSrc entries
+also show a CAM warning when vidsrc.mov's own metadata says the copy is a
+cam rip - e.g. brand-new theatrical releases).
+
+If either scraper ever shows a "relay required" / "relay unreachable" entry,
+that entry tells you exactly what to fix - no more silent empty results.
 
 ## How it works
 
 ```
-getStreams(tmdbId, type, season, episode)
-  1. TMDB details via movy's open mirror db.wecollege.net/3
+getStreams(tmdbId, type, season, episode)                 (movy.js / vidsrc.js)
+  1. TMDB details via the open mirror db.wecollege.net/3
      (title, year, imdbId, totalSeasons - no API key needed)
-  2. GET <relay>/seed?mediaId=<tmdbId>          (relay -> api.wecollege.net)
-  3. GET <relay>/<city>/sources?...&seed=...    (encrypted payload)
-  4. decrypt: base64url -> keystream(seed, tmdbId) -> XOR -> "mvm1" check
+  1b. [vidsrc.js only] vidsrc.mov metadata (data.vidsrc.sh/api.php, open):
+     file_name -> quality hint + CAM warning
+  2. GET <relay>/seed?mediaId=<tmdbId>&ref=movy|vidy
+     (relay -> api.wecollege.net with the matching site Referer)
+  3. GET <relay>/<city>/sources?...&seed=...&ref=...    (encrypted payload)
+  4. decrypt in the plugin: base64url -> keystream(seed, tmdbId) -> XOR
+     -> "mvm1" check
   5. map sources + subtitles to Nuvio streams:
      - playlist URLs -> <relay>/hls?u=<enc>&ctx=<self-heal context>
      - headers: Referer https://www.vidy.st/    (set by the provider)
   6. on playback, if a playlist 403s, the relay re-runs 2-4 in one burst
      and serves the fresh URL (cached 5 min; variants carry ctx too)
+
+vidsrc.mov primary vs Premium:
+  - primary CDN chain (vidsrc.sh gate -> rotating host -> api.php):
+    Cloudflare Turnstile captcha + single-use tokens -> NOT scrapable
+    headlessly; only its open metadata endpoint is used
+  - Premium server = vidy.st -> api.wecollege.net (same pool) -> scraped
 ```
 
 The decrypt is a custom stream cipher derived from the site's own client code:
@@ -141,8 +174,15 @@ mixing, golden-ratio constants, and a 61-slot permutation table.
 
 ## Troubleshooting
 
-- **No streams at all** - the Relay URL is wrong, or the relay is not running.
-  Check `http://<relay>:8787/health` from the device.
+- **No streams at all** - check the source picker for a diagnostic entry
+  ("relay required" / "relay unreachable") - it names the exact problem.
+  The VidSrc scraper also shows nothing for a title when neither vidsrc.mov
+  nor its servers have it (e.g. very new releases); that is a real
+  "not available", not an error.
+- **"CAM" in a VidSrc entry** - vidsrc.mov's own metadata lists the only
+  copy as a cam rip (typical for movies still in theaters). Better sources
+  usually appear days-to-weeks after release; the Movy scraper often has
+  different copies - try both.
 - **Streams found but playback fails** - make sure "Proxy HLS playlists" is
   ON, and that the device can reach both the relay (playlists) and the CDN
   (segments). Playback on a network that is NOT the relay's LAN is exactly
@@ -155,14 +195,15 @@ mixing, golden-ratio constants, and a 61-slot permutation table.
 
 ## Notes
 
-- movy.sc changes its CDN hosts and endpoints from time to time; the provider
-  isolates everything in the constants at the top of `movy.js`.
+- movy.sc / vidsrc.mov change their CDN hosts and endpoints from time to
+  time; the scrapers isolate everything in the constants at the top of
+  `movy.js` / `vidsrc.js`.
 - Test locally with Node 18+ before pushing to your fork:
 
   ```bash
   RELAY_URL=http://127.0.0.1:8787 node -e "
   global.SCRAPER_SETTINGS={relayUrl:'http://127.0.0.1:8787',cities:'miami,boise'};
-  require('./providers/movy.js').getStreams('296244','tv',1,1)
+  require('./providers/vidsrc.js').getStreams('1396','tv',1,1)
     .then(s=>console.log(s.map(x=>x.name)))"
   ```
 
