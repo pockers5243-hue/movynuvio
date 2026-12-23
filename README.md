@@ -8,6 +8,10 @@ repository format.
 - Movies and TV shows, up to 4K, with embedded subtitle tracks when available
 - Multi-server: queries all the servers vidsrc.mov's own player offers for
   its Vidnest server (Beta, Delta, Gama, Catflix, Primesrc, Vidlink, ...)
+- **Fast** - every server is queried at once and the picker stops waiting
+  once two playable streams are in; servers that hang (their upstreams can
+  sit dead for the full 30s request timeout) are skipped instead of
+  stalling the list, and everything is capped by a hard search deadline
 - **Zero setup** - no relay, no extra services, nothing to run. Install the
   repository, enable the scraper, play
 - Clean, readable provider code (no obfuscation), GPL-3.0 like the parent repo
@@ -82,7 +86,7 @@ scraper entry from `manifest.json` into the fork's own `manifest.json`
   "id": "vidsrc",
   "name": "VidSrc",
   "description": "vidsrc.mov movies & TV up to 4K with subtitles - direct multi-server, no extra setup needed",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "you",
   "supportedTypes": ["movie", "tv"],
   "filename": "providers/vidsrc.js",
@@ -125,6 +129,25 @@ vidsrc.mov itself.
   `hexa,prime,ophim,filxer,lamda,sigma,zeta` ( Vidlink, Prime, Ophim, Filxer,
   Lamda, Sigma, Zeta). These are occasionally offline; failures are skipped
   silently.
+- **Quick return after (seconds)** - default `6`. Once at least two playable
+  streams have been found, the picker stops waiting for the remaining
+  servers after this many seconds. With a single stream found, a 9s grace
+  period applies instead.
+- **Search deadline (seconds)** - default `12`. Hard cap for the whole
+  search: whatever has been found by this point is shown, and servers
+  still pending are skipped. Raise it on patient networks to hunt for more
+  sources (the app kills a scraper after 60s).
+
+## Why it is fast
+
+All 12 servers are queried in parallel, but some of them hang for tens of
+seconds before failing (their upstreams are dead - measured worst case:
+31 seconds for a movie whose first streams were ready after 0.8s). So the
+provider does not wait for every answer: the TMDB title lookup rides along
+in parallel, results are returned as soon as enough playable streams are
+in, and no query is waited on past the hard deadline. In practice the
+picker shows its first entries after 1-6 seconds instead of after the
+slowest dead server.
 
 ## Troubleshooting
 
@@ -141,6 +164,10 @@ vidsrc.mov itself.
 - **Only "Auto up to ..." qualities shown** - that entry is a multi-variant
   master: the player picks the best quality automatically and lets you
   switch tracks during playback, same as the site's own player.
+- **Missing a source you see on the website** - that server answered after
+  the search deadline and was skipped to keep the picker fast. Raise
+  **Search deadline** (or **Quick return after**) in the scraper settings
+  to wait for slower servers.
 - **vidsrc.mov itself changes** - hosts and the site secret are isolated in
   the constants at the top of `providers/vidsrc.js`.
 
