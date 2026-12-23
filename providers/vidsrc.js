@@ -1,5 +1,5 @@
 /*
- * VidSrc (vidsrc.mov) provider for Nuvio - direct, no relay. v2.1
+ * VidSrc (vidsrc.mov) provider for Nuvio - direct, no relay. v2.2
  * ----------------------------------------------------------------
  * vidsrc.mov plays through a multi-server player whose servers are
  * third-party embeds. Its "Vidnest" server (vidnest.fun - the one this
@@ -34,9 +34,9 @@
  * (their upstreams are dead), and waiting for every answer would stall
  * the picker on its slowest member - measured: 31 seconds for a movie
  * whose first streams were ready after 0.8s. All queries therefore fire
- * at once, the picker returns as soon as enough playable streams are in
- * (quick return), and no query is waited on past the hard deadline:
- * latecomers are skipped, never blocking the good ones.
+ * at once and the picker opens a short grace period after the newest
+ * stream lands (~2s, configurable) - once the good servers have spoken
+ * the list is shown, and stragglers are skipped instead of blocking it.
  *
  * License: GPL-3.0 (same as All-in-One-Nuvio)
  */
@@ -73,12 +73,12 @@ const EXTRA_SERVERS = "hexa,prime,ophim,filxer,lamda,sigma,zeta";
 /* Search cadence (ms). Healthy servers answer in well under two seconds;
  * dying upstreams can hang for the platform's full 30s request timeout, so
  * waiting for every answer would stall the picker on its slowest member.
- * These bounds replace that wait - see collectResults below. */
-const QUICK_MIN = 2;              /* streams needed for the quick return  */
-const QUICK_AFTER_MS = 6000;       /* quick-return deadline (>=2 streams) */
-const QUICK_AFTER_1_MS = 9000;    /* ...and with a single stream         */
-const MAX_WAIT_MS = 12000;        /* hard deadline for the whole search  */
-const DETAILS_TIMEOUT_MS = 2500;  /* cap for the label fetch (parallel)  */
+ * The wait is therefore bounded: the picker opens graceMs after the newest
+ * stream arrives and never waits longer than the hard deadline (see
+ * collectResults below). */
+const GRACE_MS = 2000;            /* listen this long after the newest stream */
+const MAX_WAIT_MS = 10000;        /* hard deadline when nothing arrives       */
+const DETAILS_TIMEOUT_MS = 400;   /* extra wait for the parallel label fetch  */
 
 /* ------------------------------------------------------------------ */
 /* Settings                                                            */
@@ -118,17 +118,17 @@ function onSettings() {
         },
         {
             type: "text",
-            key: "quickAfter",
-            label: "Quick return after (seconds)",
-            placeholder: "6",
-            description: "The picker stops waiting once at least " + QUICK_MIN + " playable streams are in and this many seconds have passed. Default 6 (a 9s grace applies with a single stream)."
+            key: "grace",
+            label: "Grace period (seconds)",
+            placeholder: "2",
+            description: "After the newest stream arrives, the picker keeps listening this long for more before opening. Default 2; set 1 for the fastest possible picker, 4-5 to catch slower servers."
         },
         {
             type: "text",
             key: "maxWait",
             label: "Search deadline (seconds)",
-            placeholder: "12",
-            description: "Hard cap: whatever is found by this point is shown and slow servers still pending are skipped. Default 12; raise it to hunt for more sources on patient networks."
+            placeholder: "10",
+            description: "Hard cap: whatever is found by this point is shown and slow servers still pending are skipped. Default 10; raise it to hunt for more sources on patient networks."
         }
     ];
 }
@@ -592,22 +592,23 @@ function withTimeout(promise, ms, fallback) {
 
 /* Wait for the server queries (promises that always resolve) until
  *   (a) all of them settle,
- *   (b) the quick-return deadline passes with enough playable streams in,
+ *   (b) graceMs pass with no new stream arriving after the newest one,
  *   (c) the hard deadline passes.
- * Answers arriving after the cutoff are dropped: the picker gets what is
- * ready instead of waiting on a server that is hanging, so one dead
- * upstream can never hold up the whole list. */
-function collectResults(promises, maxMs, quickMs, quick1Ms, quickMin) {
+ * Answers arriving after the cutoff are dropped: the picker opens shortly
+ * after the good servers have spoken instead of waiting on a server that
+ * is hanging, so one dead upstream can never hold up the whole list. */
+function collectResults(promises, maxMs, graceMs) {
     return new Promise(function (resolve) {
-        const t0 = Date.now();
         const results = [];
         let remaining = promises.length;
         let streamsFound = 0;
         let settled = false;
+        let graceTimer = null;
 
         function finish() {
             if (settled) return;
             settled = true;
+            if (graceTimer) clearTimeout(graceTimer);
             resolve({ results: results, skipped: remaining });
         }
 
@@ -616,18 +617,19 @@ function collectResults(promises, maxMs, quickMs, quick1Ms, quickMin) {
                 if (settled) return;
                 results.push(res);
                 remaining--;
-                if (res && res.streams) streamsFound += res.streams.length;
                 if (remaining === 0) return finish();
-                const elapsed = Date.now() - t0;
-                if ((streamsFound >= quickMin && elapsed >= quickMs) ||
-                    (streamsFound >= 1 && elapsed >= quick1Ms)) finish();
+                if (res && res.streams && res.streams.length) {
+                    streamsFound += res.streams.length;
+                    /* re-arm the grace window: keep listening graceMs past
+                     * the newest stream, then show what we have */
+                    if (graceTimer) clearTimeout(graceTimer);
+                    graceTimer = setTimeout(finish, graceMs);
+                }
             });
         });
         if (remaining === 0) return finish();
 
         setTimeout(finish, maxMs);
-        setTimeout(function () { if (streamsFound >= quickMin) finish(); }, quickMs);
-        setTimeout(function () { if (streamsFound >= 1) finish(); }, quick1Ms);
     });
 }
 
@@ -679,8 +681,7 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
 
         const servers = serverList();
         const maxWaitMs = numSetting("maxWait", MAX_WAIT_MS / 1000, 4, 50) * 1000;
-        const quickMs = Math.min(numSetting("quickAfter", QUICK_AFTER_MS / 1000, 2, 50) * 1000, maxWaitMs);
-        const quick1Ms = Math.min(quickMs + 3000, maxWaitMs);
+        const graceMs = numSetting("grace", GRACE_MS / 1000, 1, 10) * 1000;
 
         const pending = servers.map(function (server) {
             return queryServer(server, id, type, season, episode)
@@ -696,12 +697,15 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
                 });
         });
 
-        const collected = await collectResults(pending, maxWaitMs, quickMs, quick1Ms, QUICK_MIN);
+        const collected = await collectResults(pending, maxWaitMs, graceMs);
         const results = collected.results;
         if (collected.skipped > 0) {
             console.log("[VidSrc] " + collected.skipped + " slow server(s) skipped after the deadline");
         }
 
+        /* The label fetch started together with the servers; if it is not
+         * done by now it only gets a last 400ms - the fallback label costs
+         * nothing and the picker must not wait on TMDB. */
         const details = await withTimeout(detailsPromise, DETAILS_TIMEOUT_MS, null);
         const label = details && details.title
             ? details.title + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : "") + " (" + (details.year || "") + ")"
