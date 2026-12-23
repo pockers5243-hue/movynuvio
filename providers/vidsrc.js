@@ -1,5 +1,5 @@
 /*
- * VidSrc (vidsrc.mov) provider for Nuvio - direct, no relay. v2.0
+ * VidSrc (vidsrc.mov) provider for Nuvio - direct, no relay. v2.1
  * ----------------------------------------------------------------
  * vidsrc.mov plays through a multi-server player whose servers are
  * third-party embeds. Its "Vidnest" server (vidnest.fun - the one this
@@ -29,6 +29,14 @@
  * Servers: the same list vidsrc.mov's own player offers for Vidnest,
  * queried in parallel - whatever answers shows up in the picker. All
  * crypto is implemented in plain ES5-ish JS so it runs in QuickJS.
+ *
+ * Speed: some servers of the pool hang for tens of seconds before failing
+ * (their upstreams are dead), and waiting for every answer would stall
+ * the picker on its slowest member - measured: 31 seconds for a movie
+ * whose first streams were ready after 0.8s. All queries therefore fire
+ * at once, the picker returns as soon as enough playable streams are in
+ * (quick return), and no query is waited on past the hard deadline:
+ * latecomers are skipped, never blocking the good ones.
  *
  * License: GPL-3.0 (same as All-in-One-Nuvio)
  */
@@ -62,6 +70,16 @@ const SERVERS = [
 const DEFAULT_SERVERS = "beta,delta,gama,catflix,alfa";
 const EXTRA_SERVERS = "hexa,prime,ophim,filxer,lamda,sigma,zeta";
 
+/* Search cadence (ms). Healthy servers answer in well under two seconds;
+ * dying upstreams can hang for the platform's full 30s request timeout, so
+ * waiting for every answer would stall the picker on its slowest member.
+ * These bounds replace that wait - see collectResults below. */
+const QUICK_MIN = 2;              /* streams needed for the quick return  */
+const QUICK_AFTER_MS = 6000;       /* quick-return deadline (>=2 streams) */
+const QUICK_AFTER_1_MS = 9000;    /* ...and with a single stream         */
+const MAX_WAIT_MS = 12000;        /* hard deadline for the whole search  */
+const DETAILS_TIMEOUT_MS = 2500;  /* cap for the label fetch (parallel)  */
+
 /* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
@@ -81,7 +99,7 @@ function onSettings() {
         { type: "header", label: "VidSrc (vidsrc.mov) settings" },
         {
             type: "info",
-            label: "Direct mode: no relay and nothing else to run - streams are fetched from vidsrc.mov's own multi-server player and play with the headers each CDN needs. If a server is offline it is skipped automatically."
+            label: "Direct mode: no relay and nothing else to run - streams are fetched from vidsrc.mov's own multi-server player and play with the headers each CDN needs. Dead or hanging servers are skipped automatically and never hold up the source picker."
         },
         {
             type: "text",
@@ -97,6 +115,20 @@ function onSettings() {
             label: "Also try the extra servers",
             description: "Additionally query " + EXTRA_SERVERS + " (more sources, occasionally offline).",
             defaultValue: true
+        },
+        {
+            type: "text",
+            key: "quickAfter",
+            label: "Quick return after (seconds)",
+            placeholder: "6",
+            description: "The picker stops waiting once at least " + QUICK_MIN + " playable streams are in and this many seconds have passed. Default 6 (a 9s grace applies with a single stream)."
+        },
+        {
+            type: "text",
+            key: "maxWait",
+            label: "Search deadline (seconds)",
+            placeholder: "12",
+            description: "Hard cap: whatever is found by this point is shown and slow servers still pending are skipped. Default 12; raise it to hunt for more sources on patient networks."
         }
     ];
 }
@@ -537,6 +569,68 @@ function rank(q) {
     return 4;
 }
 
+/* ------------------------------------------------------------------ */
+/* Fast search: bounded wait                                           */
+/* ------------------------------------------------------------------ */
+
+function numSetting(key, fallback, min, max) {
+    const v = Number(getSetting(key, fallback));
+    if (!isFinite(v) || v <= 0) return fallback;
+    return Math.min(Math.max(v, min), max);
+}
+
+/* Race a promise against a timer. Never rejects: resolves `fallback` if
+ * the timer wins (the losing side's eventual result is ignored). */
+function withTimeout(promise, ms, fallback) {
+    return new Promise(function (resolve) {
+        let done = false;
+        const settle = function (v) { if (!done) { done = true; resolve(v); } };
+        setTimeout(function () { settle(fallback); }, ms);
+        Promise.resolve(promise).then(settle, function () { settle(fallback); });
+    });
+}
+
+/* Wait for the server queries (promises that always resolve) until
+ *   (a) all of them settle,
+ *   (b) the quick-return deadline passes with enough playable streams in,
+ *   (c) the hard deadline passes.
+ * Answers arriving after the cutoff are dropped: the picker gets what is
+ * ready instead of waiting on a server that is hanging, so one dead
+ * upstream can never hold up the whole list. */
+function collectResults(promises, maxMs, quickMs, quick1Ms, quickMin) {
+    return new Promise(function (resolve) {
+        const t0 = Date.now();
+        const results = [];
+        let remaining = promises.length;
+        let streamsFound = 0;
+        let settled = false;
+
+        function finish() {
+            if (settled) return;
+            settled = true;
+            resolve({ results: results, skipped: remaining });
+        }
+
+        promises.forEach(function (p) {
+            Promise.resolve(p).then(function (res) {
+                if (settled) return;
+                results.push(res);
+                remaining--;
+                if (res && res.streams) streamsFound += res.streams.length;
+                if (remaining === 0) return finish();
+                const elapsed = Date.now() - t0;
+                if ((streamsFound >= quickMin && elapsed >= quickMs) ||
+                    (streamsFound >= 1 && elapsed >= quick1Ms)) finish();
+            });
+        });
+        if (remaining === 0) return finish();
+
+        setTimeout(finish, maxMs);
+        setTimeout(function () { if (streamsFound >= quickMin) finish(); }, quickMs);
+        setTimeout(function () { if (streamsFound >= 1) finish(); }, quick1Ms);
+    });
+}
+
 async function queryServer(server, id, type, season, episode) {
     const url = PROMOX + apiPathFor(server, type, id, season, episode);
     const r = await fetchText(url, {
@@ -578,14 +672,17 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
         if (!id) return [];
         console.log("[VidSrc] getStreams " + id + " " + type + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : ""));
 
-        /* Start the TMDB label fetch immediately but DON'T await it — the
-         * server queries below don't depend on it, so they run in parallel
-         * with it. The label is only needed when building the stream entries
-         * after all servers have answered. */
+        /* Everything fires at the same instant. The TMDB label fetch is
+         * only needed once the answers are being formatted, so it rides
+         * along in parallel instead of adding a round trip to the front. */
         const detailsPromise = fetchDetails(id, type);
 
         const servers = serverList();
-        const results = await Promise.all(servers.map(function (server) {
+        const maxWaitMs = numSetting("maxWait", MAX_WAIT_MS / 1000, 4, 50) * 1000;
+        const quickMs = Math.min(numSetting("quickAfter", QUICK_AFTER_MS / 1000, 2, 50) * 1000, maxWaitMs);
+        const quick1Ms = Math.min(quickMs + 3000, maxWaitMs);
+
+        const pending = servers.map(function (server) {
             return queryServer(server, id, type, season, episode)
                 .then(function (res) {
                     console.log("[VidSrc] " + server.key + " (" + server.label + "): " +
@@ -597,24 +694,29 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
                     console.warn("[VidSrc] " + server.key + " error: " + (e && e.message ? e.message : e));
                     return { server: server, streams: [], subs: [], netFail: true };
                 });
-        }));
+        });
+
+        const collected = await collectResults(pending, maxWaitMs, quickMs, quick1Ms, QUICK_MIN);
+        const results = collected.results;
+        if (collected.skipped > 0) {
+            console.log("[VidSrc] " + collected.skipped + " slow server(s) skipped after the deadline");
+        }
+
+        const details = await withTimeout(detailsPromise, DETAILS_TIMEOUT_MS, null);
+        const label = details && details.title
+            ? details.title + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : "") + " (" + (details.year || "") + ")"
+            : (type === "tv" ? "TV " + id + " S" + (season || 1) + "E" + (episode || 1) : "Movie " + id);
+        console.log("[VidSrc] " + label);
 
         const netFails = results.filter(function (r) { return r.netFail; }).length;
-        if (netFails === results.length) {
-            /* every server failed at the network level - explain instead of
+        if (pending.length && (!results.length || netFails === results.length)) {
+            /* nothing answered within the deadline, or every server that did
+             * answer failed at the network level - explain instead of
              * looking like the title simply is not available */
             return [diagnosticStream("VidSrc (network unreachable)",
                 "VidSrc: could not reach " + PROMOX + "\n" +
                 "Check the device's internet connection and try again.")];
         }
-
-        /* Now resolve the label (may already be done, since it ran in parallel
-         * with the server queries). */
-        const details = await detailsPromise;
-        const label = details && details.title
-            ? details.title + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : "") + " (" + (details.year || "") + ")"
-            : (type === "tv" ? "TV " + id + " S" + (season || 1) + "E" + (episode || 1) : "Movie " + id);
-        console.log("[VidSrc] " + label);
 
         const seen = {};
         const out = [];
