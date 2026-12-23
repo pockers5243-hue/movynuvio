@@ -1,0 +1,20 @@
+{
+  "name": "VidSrc-Nuvio",
+  "version": "2.0.0",
+  "scrapers": [
+    {
+      "id": "vidsrc",
+      "name": "VidSrc",
+      "description": "vidsrc.mov movies & TV up to 4K with subtitles - direct multi-server, no extra setup needed",
+      "version": "2.0.0",
+      "author": "VidSrc-Nuvio contributors",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/vidsrc.js",
+      "enabled": true,
+      "hasSettings": true,
+      "formats": ["m3u8", "mp4", "mkv"],
+      "logo": "https://www.google.com/s2/favicons?domain=vidsrc.mov&sz=128",
+      "contentLanguage": ["en", "hi", "bn", "ta", "te"]
+    }
+  ]
+}
