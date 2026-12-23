@@ -578,11 +578,11 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
         if (!id) return [];
         console.log("[VidSrc] getStreams " + id + " " + type + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : ""));
 
-        const details = await fetchDetails(id, type);
-        const label = details && details.title
-            ? details.title + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : "") + " (" + (details.year || "") + ")"
-            : (type === "tv" ? "TV " + id + " S" + (season || 1) + "E" + (episode || 1) : "Movie " + id);
-        console.log("[VidSrc] " + label);
+        /* Start the TMDB label fetch immediately but DON'T await it — the
+         * server queries below don't depend on it, so they run in parallel
+         * with it. The label is only needed when building the stream entries
+         * after all servers have answered. */
+        const detailsPromise = fetchDetails(id, type);
 
         const servers = serverList();
         const results = await Promise.all(servers.map(function (server) {
@@ -607,6 +607,14 @@ async function getStreams(tmdbId, mediaType, season = null, episode = null) {
                 "VidSrc: could not reach " + PROMOX + "\n" +
                 "Check the device's internet connection and try again.")];
         }
+
+        /* Now resolve the label (may already be done, since it ran in parallel
+         * with the server queries). */
+        const details = await detailsPromise;
+        const label = details && details.title
+            ? details.title + (type === "tv" ? " S" + (season || 1) + "E" + (episode || 1) : "") + " (" + (details.year || "") + ")"
+            : (type === "tv" ? "TV " + id + " S" + (season || 1) + "E" + (episode || 1) : "Movie " + id);
+        console.log("[VidSrc] " + label);
 
         const seen = {};
         const out = [];
