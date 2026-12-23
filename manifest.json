@@ -1,12 +1,12 @@
 {
   "name": "VidSrc-Nuvio",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "scrapers": [
     {
       "id": "vidsrc",
       "name": "VidSrc",
       "description": "vidsrc.mov movies & TV up to 4K with subtitles - direct multi-server, no extra setup needed",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "author": "VidSrc-Nuvio contributors",
       "supportedTypes": ["movie", "tv"],
       "filename": "providers/vidsrc.js",
